@@ -1026,11 +1026,14 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
       pc != reinterpret_cast<uint64_t>(si->si_addr) &&
       memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
-  // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
+  // A fault inside idroid_guest_cas32 or idroid_guest_store32 (unmapped or read-only guest
+  // memory): return -1. One range covers both: idroid_guest_word_fault_lo starts at
+  // idroid_guest_store32 and idroid_guest_word_fault_hi ends the compare-exchange's store
+  // (entry.S).
   if ((sig == SIGSEGV || sig == SIGBUS) &&
-      pc >= reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_lo) &&
-      pc < reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_hi)) {
-    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_cas32_recover);
+      pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
+      pc < reinterpret_cast<uint64_t>(idroid_guest_word_fault_hi)) {
+    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_word_recover);
     return;
   }
   if (!vm::in_guest(pc)) {
