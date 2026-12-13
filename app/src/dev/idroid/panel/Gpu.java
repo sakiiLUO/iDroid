@@ -41,6 +41,11 @@ final class Gpu {
     static final String HOST = "libgpuhost.so";
     static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
 
+    /** The rate iOS is asked for while the panel's cap is on, in Hz (the settings' switch). */
+    static final int CAP_HZ = 60;
+    /** The "panel" preference that holds the display to {@link #CAP_HZ}. */
+    static final String CAP_60 = "cap60";
+
     private Gpu() { }
 
     /**
@@ -390,16 +395,19 @@ final class Gpu {
     /**
      * The rate the default display may refresh at: the highest mode at its current
      * resolution at or under the peak the system allows (`saver`: capped at 60 Hz,
-     * which battery saver holds the panel to while it is on). 0 with no display.
-     * `peak_refresh_rate` is a per-user System setting, read for this app's user,
-     * and unset there is no known cap.
+     * which battery saver holds the panel to while it is on; the panel's own cap to
+     * {@link #CAP_HZ}, which the settings' switch turns on, holds it there always).
+     * 0 with no display. `peak_refresh_rate` is a per-user System setting, read for this
+     * app's user, and unset there is no known cap.
      */
     static float allowedRate(Context c, boolean saver) {
         float allowed = 0;
         Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
         if (d == null) return 0;
         float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
-        if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
+        if (saver) peak = Math.min(peak == 0 ? CAP_HZ : peak, CAP_HZ);
+        if (c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(CAP_60, false))
+            peak = Math.min(peak == 0 ? CAP_HZ : peak, CAP_HZ);
         float active = d.getMode().getRefreshRate();
         // No known cap (no setting): keep the fastest mode at this resolution, as
         // before. With a cap but no mode fitting under it, clamp to the cap.
