@@ -15,11 +15,10 @@ O=build/apk
 # The phone a package is built for alone (app/src/.../DeviceProfile.java, "idroid.profile"):
 # its resource file overrides the default model, so the package behaves as that phone's in any
 # device. Without it the package uses the defaults its own model number gives.
-PROFILE_RES=""
+PROFILE_MODEL=""
 case "${IDROID_PROFILE:-}" in
   "") ;;
-  mate20)    PROFILE_RES=app/profiles/mate20/values.xml ;;
-  honor50)   PROFILE_RES=app/profiles/honor50/values.xml ;;
+  mate20|honor50) PROFILE_MODEL="$(tr -d '\n' < "app/profiles/${IDROID_PROFILE}/model")" ;;
   *) echo "build-apk.sh: unknown idroid.profile ${IDROID_PROFILE} (mate20, honor50)" >&2; exit 1 ;;
 esac
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
@@ -35,7 +34,27 @@ if [ -z "$VERSION_CODE" ]; then
   [ -n "$VERSION_CODE" ] || { VERSION_CODE=1; echo "build-apk.sh: no git history: version code 1"; }
 fi
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
-"$BT/aapt2" compile --dir app/res -o "$O/res.zip"
+# A package built for one phone alone compiles a copy of the resources whose model is that
+# phone's: the one resource file differs, so the app's own lookups by name still find
+# everything else, and the table stays the one aapt2 wrote.
+if [ -n "$PROFILE_MODEL" ]; then
+  rm -rf "$O/res-src" && cp -R app/res "$O/res-src"
+  cp app/res/values/strings.xml "$O/res-src/values/strings.xml"
+  python3 - "$O/res-src/values/strings.xml" "$PROFILE_MODEL" <<'PY'
+import re, sys
+path, model = sys.argv[1], sys.argv[2]
+text = open(path, encoding="utf-8").read()
+new, n = re.subn(r'<string name="idroid_DeviceModel"[^>]*>[^<]*</string>',
+                 '<string name="idroid_DeviceModel" translatable="false">%s</string>' % model, text)
+if n != 1:
+    sys.exit("build-apk.sh: idroid_DeviceModel not found once in strings.xml")
+open(path, "w", encoding="utf-8").write(new)
+print("build-apk.sh: the package's model is %s" % model)
+PY
+fi
+RES_DIR=app/res
+[ -n "$PROFILE_MODEL" ] && RES_DIR="$O/res-src"
+"$BT/aapt2" compile --dir "$RES_DIR" -o "$O/res.zip"
 "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
 javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
@@ -166,34 +185,6 @@ mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 # in place of the default's, and the matches are named the model's. The package is the same
 # code as every other; only one resource file's contents differ, and the string lookups go
 # by name in that one.
-if [ -n "$PROFILE_RES" ]; then
-  rm -rf "$O/profile_res" && mkdir -p "$O/profile_res/values"
-  cp "$PROFILE_RES" "$O/profile_res/values/"
-  "$BT/aapt2" compile -o "$O/profile_entry.zip" --dir "$O/profile_res"
-  python3 - "$O/base.apk" "$O/profile_entry.zip" <<'PY'
-import sys, zipfile, os
-apk, entry_zip = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(entry_zip) as e:
-    member = e.namelist()[0]
-    data = e.read(member)
-with zipfile.ZipFile(apk) as src:
-    items = [(i, src.read(i.filename)) for i in src.infolist()]
-if not any(i.filename == "resources.arsc" for i, _ in items):
-    sys.exit("build-apk.sh: no resources.arsc to replace: was the package already linked?")
-tmp = apk + ".tmp"
-with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
-    for info, payload in items:
-        if info.filename == "resources.arsc":
-            dst.writestr(info, data)
-            continue
-        if info.filename == member:
-            continue
-        dst.writestr(info, payload)
-os.replace(tmp, apk)
-print("build-apk.sh: profile model from %s" % member)
-PY
-  rm -rf "$O/profile_entry.zip" "$O/profile_res"
-fi
 "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
 KS=build/debug.keystore
