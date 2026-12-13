@@ -68,7 +68,7 @@ no issue.
 | Requirement | Notes |
 | --- | --- |
 | LSE atomics | Older cores such as Cortex-A73/A53 (the Snapdragon 685's) lack them and **will not be supported**: iOS has about a million of these instructions, and doing them in software would make it too slow (#17). |
-| Linux 5.13 or later, or a 5.10 kernel with the PAC key-control prctl backported (e.g. Android 5.10 GKI). Linux 4.19+ where the processor has no PAuth | Only a system update from the maker can bring a newer kernel; an app cannot (#33). |
+| Linux 5.13 or later, or a kernel with the PAC key-control prctl backported (e.g. Android 5.10 GKI); 4.14 where the processor has no PAuth | Only a system update from the maker can bring a newer kernel; an app cannot (#33). Below 5.6, the `pidfd` family has no fallback for sockets (files reopen through `/proc`), and `MADV_POPULATE_WRITE` and an unprivileged `SO_BINDTODEVICE` are done another way or only logged. |
 | 8 GB of memory | |
 | 50 GB of free storage | |
 
@@ -76,9 +76,6 @@ Processors without `paca`/`pacg` (such as the Dimensity 9500): #68 removed that 
 [v0.3](https://github.com/tiann/iDroid/releases/tag/v0.3) (#20).
 
 ## GPU
-
-Android 10 uses CPU rendering. The GPU host and its Vulkan library need Android 11 or
-later, independent of the Linux kernel version.
 
 | GPU | State |
 | --- | --- |

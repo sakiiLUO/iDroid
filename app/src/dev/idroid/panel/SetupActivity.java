@@ -289,9 +289,11 @@ public final class SetupActivity extends Activity {
             kernelText = getString(R.string.device_kernel_ok, shortRelease);
         else if (Boolean.TRUE.equals(cpu.pauth))
             kernelText = getString(R.string.device_kernel_bad_pac);
-        else
+        else {
+            int[] floor = Setup.kernelFloor(cpu.pauth);
             kernelText = getString(R.string.device_kernel_bad, shortRelease,
-                    Setup.kernelMinVersion(cpu.pauth));
+                    floor[0] + "." + floor[1]);
+        }
         item(R.string.device_kernel, kernelText, kernel ? GREEN : RED);
 
         long mem = Setup.totalMemory(this);
@@ -329,10 +331,6 @@ public final class SetupActivity extends Activity {
     private void gpu() {
         title.setText(words(getText(R.string.gpu_title)));
         text(body, getString(R.string.gpu_body), 16, WHITE);
-        if (!Gpu.supportsHost()) {
-            item(R.string.gpu_title, getString(R.string.gpu_old_android), AMBER);
-            return;
-        }
         if (gpuFor != Device.current(this) && !probing) gpu = null;
         if (gpu == null) {
             ProgressBar spinner = new ProgressBar(this);

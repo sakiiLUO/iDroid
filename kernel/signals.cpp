@@ -632,6 +632,19 @@ void threads_retired_reset() {
     if (slot.load() != g_tls_th) slot.store(nullptr);
 }
 
+namespace {
+// Whether the address keys are in effect in this thread: PACIA signs its input while they
+// are, and leaves it as it is while they are not (SCTLR_EL1.EnIA clear). Only called where
+// the processor has PAuth (HWCAP_PACA): elsewhere the instruction traps (isa_compat.cpp).
+// PACIZA X9 is written as its encoding, which the assembler emits for a baseline armv8-a
+// target where the mnemonic is refused.
+bool pac_enforced() {
+  uint64_t p = 0x1122334455667788ull, q = p;
+  asm volatile("mov x9, %1\n\t.inst 0xdac123e9\n\tmov %0, x9" : "=r"(q) : "r"(p) : "x9");
+  return q != p;
+}
+}  // namespace
+
 ThreadHost* thread_prepare() {
   // 256 KiB, aligned to its size so the handler finds the block from sp.
   constexpr uint64_t kSize = ThreadHost::kStackSize;
@@ -685,11 +698,19 @@ ThreadHost* thread_prepare() {
   // Apple's code signs pointers; with the address keys off every PAC* leaves the
   // pointer as it is and every AUT* passes, as the preprocessed cache expects.
   // A processor without PAuth has no keys (its PAC instructions trap: isa_compat.cpp); one
-  // with them cannot run the cache with its keys on, which needs the key-control prctl
-  // (Linux 5.13, or a backport such as Android 5.10 GKI) to turn off.
-  if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0 && (getauxval(AT_HWCAP) & HWCAP_PACA))
-    fatal("the processor has pointer authentication, and its keys cannot be turned off "
-          "(PR_PAC_SET_ENABLED_KEYS needs Linux 5.13 or later, or a kernel with the backport)");
+  // with them cannot run the cache with its keys on, which the key-control prctl (Linux
+  // 5.13, or a backport such as Android 5.10 GKI) turns off. Where the prctl is absent the
+  // keys may already be off: a kernel below 5.13 leaves them alone for a process that does
+  // not ask for them. Ask the instructions instead of the release, so that such a kernel
+  // runs, and one that does enforce them is still refused.
+  if (getauxval(AT_HWCAP) & HWCAP_PACA) {
+    const bool turned_off = prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) == 0;
+    if (!turned_off && pac_enforced())
+      fatal("the processor has pointer authentication, and its keys are in effect and "
+            "cannot be turned off (PR_PAC_SET_ENABLED_KEYS needs Linux 5.13 or later, or a "
+            "kernel with the backport)");
+    if (!turned_off) logf("ikernel: pointer-authentication keys are off without the prctl");
+  }
   return th;
 }
 
@@ -1002,13 +1023,14 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
   if (sig == SIGSEGV && memobj::on_remote_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
   // A write into a write-protected CoW snapshot range: restore writability and retry.
-  if (sig == SIGSEGV &&
-      memobj::handle_write_fault(sig, si->si_code, pc, reinterpret_cast<uint64_t>(si->si_addr))) return;
-  // A fault accessing a guest word in store32 or cas32 returns -1.
+  if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
+      pc != reinterpret_cast<uint64_t>(si->si_addr) &&
+      memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
+  // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
   if ((sig == SIGSEGV || sig == SIGBUS) &&
-      pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
-      pc < reinterpret_cast<uint64_t>(idroid_guest_word_fault_hi)) {
-    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_word_recover);
+      pc >= reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_lo) &&
+      pc < reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_hi)) {
+    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_cas32_recover);
     return;
   }
   if (!vm::in_guest(pc)) {

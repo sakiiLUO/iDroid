@@ -12,6 +12,16 @@ BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
 JAR="$SDK/platforms/android-36/android.jar"
 [ -f "$JAR" ] || JAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)"
 O=build/apk
+# The phone a package is built for alone (app/src/.../DeviceProfile.java, "idroid.profile"):
+# its resource file overrides the default model, so the package behaves as that phone's in any
+# device. Without it the package uses the defaults its own model number gives.
+PROFILE_RES=""
+case "${IDROID_PROFILE:-}" in
+  "") ;;
+  mate20)    PROFILE_RES=app/profiles/mate20/values.xml ;;
+  honor50)   PROFILE_RES=app/profiles/honor50/values.xml ;;
+  *) echo "build-apk.sh: unknown idroid.profile ${IDROID_PROFILE} (mate20, honor50)" >&2; exit 1 ;;
+esac
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
 # is the number of commits, which only grows. Without git (a source archive) VERSION_NAME and
@@ -152,6 +162,38 @@ fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)
+# The phone a package is built for alone (above) overrides the model: its compiled table goes
+# in place of the default's, and the matches are named the model's. The package is the same
+# code as every other; only one resource file's contents differ, and the string lookups go
+# by name in that one.
+if [ -n "$PROFILE_RES" ]; then
+  rm -rf "$O/profile_res" && mkdir -p "$O/profile_res/values"
+  cp "$PROFILE_RES" "$O/profile_res/values/"
+  "$BT/aapt2" compile -o "$O/profile_entry.zip" --dir "$O/profile_res"
+  python3 - "$O/base.apk" "$O/profile_entry.zip" <<'PY'
+import sys, zipfile, os
+apk, entry_zip = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(entry_zip) as e:
+    member = e.namelist()[0]
+    data = e.read(member)
+with zipfile.ZipFile(apk) as src:
+    items = [(i, src.read(i.filename)) for i in src.infolist()]
+if not any(i.filename == "resources.arsc" for i, _ in items):
+    sys.exit("build-apk.sh: no resources.arsc to replace: was the package already linked?")
+tmp = apk + ".tmp"
+with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
+    for info, payload in items:
+        if info.filename == "resources.arsc":
+            dst.writestr(info, data)
+            continue
+        if info.filename == member:
+            continue
+        dst.writestr(info, payload)
+os.replace(tmp, apk)
+print("build-apk.sh: profile model from %s" % member)
+PY
+  rm -rf "$O/profile_entry.zip" "$O/profile_res"
+fi
 "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
 KS=build/debug.keystore

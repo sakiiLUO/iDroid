@@ -166,6 +166,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final RectF screen = new RectF();
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private float exclusionDensity;
+    private int exclusionBottom;       // main thread: where the right edge's exclusion ended
     private boolean exclusionActive;   // main thread: whether non-empty exclusion rects are applied
     private final AtomicBoolean controlsRefreshQueued = new AtomicBoolean();
     private final Runnable controlsRefresh = () -> {
@@ -289,13 +290,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /**
-     * Excludes the middle 200 dp of the left edge (Android's per-edge cap) from system Back
-     * gestures while iOS is showing, and clears exclusions while iOS is unavailable so Android
-     * Back still exits the task during boot, sleep, or disconnect. The right edge is left to
-     * Android along its whole length: a back from it is iOS's Home (MainActivity), which a strip
-     * of the edge where it did nothing would make hard to find. That costs the few swipes iOS
-     * apps take from the right edge (Safari's forward): they reached iOS in that strip alone
+     * Excludes the left edge and the two side edges' lower part (Android's per-edge cap) from
+     * system Back gestures while iOS is showing, and clears exclusions while iOS is unavailable
+     * so Android Back still exits the task during boot, sleep, or disconnect. The right edge is
+     * left to Android along its whole length: a back from it is iOS's Home (MainActivity), which
+     * a strip of the edge where it did nothing would make hard to find. That costs the few swipes
+     * iOS apps take from the right edge (Safari's forward): they reached iOS in that strip alone
      * before, and reach it nowhere on the edge now.
+     *
+     * The bottom edge is not excluded. Android's navigation gesture there is not a Back the app
+     * can take or refuse: it is the system's own, and the exclusion API does not cover it, so a
+     * swipe up from the bottom of the glass leaves the app whatever the panel does. Android 10
+     * and later let the app ask for the navigation bar to be hidden three times ("sticky
+     * immersive", MainActivity), and after that the gesture takes a second swipe, the first
+     * showing the bar for a moment. The rest is iOS being given the finger: atRim sends a finger
+     * coming down within RIM_MM of the panel's bottom as one coming in over an iPhone's edge, and
+     * a swipe up from there reaches SpringBoard.
      */
     @android.annotation.TargetApi(29)
     private void updateGestureExclusion(int width, int height) {
@@ -310,7 +320,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (width <= 0 || height <= 0) return;
         float density = getResources().getDisplayMetrics().density;
         if (exclusionActive && width == exclusionWidth && height == exclusionHeight
-                && density == exclusionDensity) return;
+                && density == exclusionDensity && exclusionBottom == edgeBottom(height, density))
+            return;
         int exclW = Math.min(width / 2, (int) Math.ceil(GESTURE_EXCLUSION_WIDTH_DP * density));
         int exclH = Math.min(height, (int) (GESTURE_EXCLUSION_HEIGHT_DP * density));
         if (exclW <= 0 || exclH <= 0) return;
@@ -318,9 +329,28 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         exclusionWidth = width;
         exclusionHeight = height;
         exclusionDensity = density;
+        // Each edge is excluded on its own: one rectangle wider than half the screen spans the
+        // bottom instead, and the system then takes the whole of it as the back edge.
         int exclTop = (height - exclH) / 2;
-        setSystemGestureExclusionRects(Collections.singletonList(
-                new Rect(0, exclTop, exclW, exclTop + exclH)));
+        exclusionBottom = edgeBottom(height, density);
+        java.util.List<android.graphics.Rect> rects = new java.util.ArrayList<>(2);
+        rects.add(new android.graphics.Rect(0, exclTop, exclW, exclTop + exclH));
+        rects.add(new android.graphics.Rect(
+                width - exclW, exclusionBottom - exclH, width, exclusionBottom));
+        setSystemGestureExclusionRects(rects);
+    }
+
+    /** Where the right edge's exclusion ends: the panel's bottom where it is this screen's own. */
+    private int edgeBottom(int height, float density) {
+        float bottom;
+        boolean zoomable;
+        synchronized (lock) {
+            bottom = screen.bottom;
+            zoomable = zoomButton != null;
+        }
+        float band = RIM_MM / 25.4f * density;
+        if (!zoomable || bottom >= height - band) return height;
+        return Math.max(0, Math.round(bottom));
     }
 
     @Override
