@@ -32,14 +32,12 @@ permissions:
 
 jobs:
   build:
-    # GitHub's stock macOS image: a fork has no `xcode-27` runner of its own, and the
-    # image carries Xcode 27 (the smallest of them with the iOS SDK the guest needs).
-    runs-on: macos-15
+    # GitHub's hosted image with Xcode 27 and the iOS 27 SDK the guest components are built
+    # against (actions/runner-images, `xcode-27`): an older image has no iOS 27 SDK.
+    runs-on: xcode-27
     timeout-minutes: 120
     env:
-      # The newest Xcode the image carries, by name's sort: xcodebuild's default may be an
-      # older one than the iOS SDK the guest components need.
-      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       # The library takes the metallibs committed in reims-vgpu's working copy, as a Linux host
       # does, not ones this runner's Xcode compiles: its build script then watches nothing of
       # Xcode's, whose paths and times differ from runner to runner, and a kept target directory
