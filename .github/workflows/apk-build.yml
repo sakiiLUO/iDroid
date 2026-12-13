@@ -5,10 +5,10 @@
 #
 # Run it from the Actions tab:  Actions → "APK (build on demand)" → Run workflow
 #
-# Signing: the repository secret ANDROID_KEYSTORE where it exists (the project's key). Otherwise
-# the key of the previous run (the artifact keeps it) or a new one; the packages then install over
-# the ones of that run and no other's. A package never installs over an official iDroid release:
-# a different key means the official app is uninstalled first.
+# Signing: the repository secret ANDROID_KEYSTORE, where it is set: every run then signs with
+# that key, so its packages install over the earlier ones and keep the app's data (the firmware
+# among it). Without it each run makes a key of its own, and its packages install over no other
+# run's. No package installs over an official iDroid release: that key is the project's.
 name: APK (build on demand)
 
 # A push to main builds at once, so that a fork needs no click: pushing the branch is the whole
@@ -145,30 +145,19 @@ jobs:
           python3 -m pip install --user --break-system-packages mako packaging pyyaml
           PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" scripts/build-gpu.sh driver
 
-      # The key the previous run kept (below), where there is one: the run's.
-      - uses: actions/download-artifact@v8
-        continue-on-error: true
-        with:
-          name: iDroid-profiles
-          path: previous
       - name: Signing key
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
         run: |
           mkdir -p build
-          if ls previous/ANDROID_KEYSTORE.*.b64 >/dev/null 2>&1; then
-            base64 --decode previous/ANDROID_KEYSTORE.*.b64 > build/debug.keystore
-            echo "reusing the key an earlier run of this workflow kept"
-          fi
           if [ -n "$KEYSTORE" ]; then
             echo "$KEYSTORE" | base64 --decode > build/debug.keystore
-          elif [ -f build/debug.keystore ]; then
-            :  # the earlier run's, decoded above
+            echo "signed with the repository's key (secret ANDROID_KEYSTORE)"
           else
             keytool -genkeypair -keystore build/debug.keystore -storepass android -keypass android \
               -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=iDroid local" \
               >/dev/null 2>&1
-            echo "signed with a key made for this run"
+            echo "::warning::no ANDROID_KEYSTORE secret: a key made for this run, so this package installs over no other run's"
           fi
 
       # Two packages, one for each phone this tree carries a profile for
@@ -198,9 +187,9 @@ jobs:
           build ""      0.6.1-generic  300004
           (cd out && shasum -a 256 *.apk > SHA256SUMS)
 
-      # The signing key the packages above got: kept as the artifact of the same name so that the
-      # next run signs with it and its packages install over these (a new key would need each app
-      # uninstalled first). Only this run's key: a secret never shadows it.
+      # The key these packages got, for the repository secret ANDROID_KEYSTORE: with it set, every
+      # run signs with the same key and its packages install over the earlier ones. Without it each
+      # run makes a key of its own, and a new package needs the app uninstalled first.
       - name: Keep the signing key for the next run
         run: |
           mkdir -p out
