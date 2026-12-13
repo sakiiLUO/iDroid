@@ -204,7 +204,8 @@ jobs:
       - name: Keep the signing key for the next run
         run: |
           mkdir -p out
-          base64 -w0 build/debug.keystore > "out/ANDROID_KEYSTORE.$(date +%s).b64"
+          # macOS base64 has no -w: one line, as the decode side expects a single blob.
+          base64 < build/debug.keystore | tr -d '\n' > "out/ANDROID_KEYSTORE.$(date +%s).b64"
 
       - uses: actions/upload-artifact@v7
         with:
