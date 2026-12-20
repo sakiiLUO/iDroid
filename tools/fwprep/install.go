@@ -30,16 +30,25 @@ const (
 	deviceTreeSize = 51568
 )
 
+// The App cryptex (Cryptex1,AppOS in the IPSW's BuildManifest): Safari's settings pane and
+// its daemons. The iPad's IPSW has the same image.
+const (
+	appCryptexImage = "141-08824-252.dmg"
+	appCryptexSize  = 16777216
+)
+
 // A device's firmware: its IPSW and the members of it install reads. A watch has no OS
 // cryptex: its shared cache is on the System volume.
 type firmwareSet struct {
-	ipswSize       int64
-	systemImage    string
-	systemSize     uint64
-	cryptexImage   string // "" when the firmware has none
-	cryptexSize    uint64
-	deviceTree     string
-	deviceTreeSize uint64
+	ipswSize        int64
+	systemImage     string
+	systemSize      uint64
+	cryptexImage    string // "" when the firmware has none
+	cryptexSize     uint64
+	appCryptexImage string // "" when the firmware has none (Safari's App cryptex)
+	appCryptexSize  uint64
+	deviceTree      string
+	deviceTreeSize  uint64
 }
 
 const (
@@ -49,18 +58,21 @@ const (
 
 // The firmwares install knows, by device. Device.java lists the same IPSW members.
 var firmwares = map[string]firmwareSet{
-	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
-	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "DeviceTree.n207sap.im4p", 39613},
+	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, appCryptexImage, appCryptexSize, deviceTree, deviceTreeSize},
+	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39613},
 	// MacBook Air (M1): macOS 27.2.1 (26B131).
-	macDevice: {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "DeviceTree.j313ap.im4p", 43208},
+	macDevice: {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "141-12233-179.dmg", 54525952, "DeviceTree.j313ap.im4p", 43208},
 	// iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
-	"iPad14,1": {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, "DeviceTree.j310ap.im4p", 40079},
+	"iPad14,1": {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, appCryptexImage, appCryptexSize, "DeviceTree.j310ap.im4p", 40079},
 }
 
 // members are what install reads of the firmware's IPSW, the device tree first; the
-// images are read in place, so they must be stored, not compressed.
+// large AEA images are read in place, so they must be stored, not compressed.
 func (f firmwareSet) members() []ipswMember {
 	m := []ipswMember{{deviceTreeDir + f.deviceTree, f.deviceTreeSize, false}}
+	if f.appCryptexImage != "" {
+		m = append(m, ipswMember{f.appCryptexImage, f.appCryptexSize, false})
+	}
 	if f.cryptexImage != "" {
 		m = append(m, ipswMember{f.cryptexImage, f.cryptexSize, true})
 	}
@@ -162,6 +174,15 @@ func install(args []string) error {
 		}
 		defer os.Remove(img(fw.deviceTree) + ".local")
 		open = func(name string) (*image, error) {
+			if !archive.isStored(name) {
+				tmp := img(name) + ".local"
+				if err := archive.extractFile(name, tmp); err != nil {
+					return nil, err
+				}
+				im, err := openImage(tmp)
+				os.Remove(tmp)
+				return im, err
+			}
 			r, size, err := archive.section(name)
 			if err != nil {
 				return nil, err
@@ -234,6 +255,39 @@ func install(args []string) error {
 				}
 			}
 		}
+		if fw.appCryptexImage != "" {
+			im, err = open(fw.appCryptexImage)
+			if err != nil {
+				return err
+			}
+			// Where the System volume's System/Cryptexes/App points: on the phone and the
+			// iPad a link the volume has, which without this dangles, and with it
+			// System/Library/PreferenceBundles/MobileSafariSettings.bundle (issue #3163).
+			appCryptexRoot := filepath.Join(*root, "private/preboot/Cryptexes/App")
+			if *device == macDevice {
+				appCryptexRoot = filepath.Join(*root, "System/Volumes/Preboot/Cryptexes/App")
+			}
+			// No progress of its own: it is in the cryptex step, whose count the OS cryptex
+			// has just brought to its end, and a second count from zero would take the
+			// app's bar back. The image is small beside it.
+			err = extract(im, "", appCryptexRoot, extractOptions{}, nil)
+			im.Close()
+			if err != nil {
+				return fmt.Errorf("App cryptex: %w", err)
+			}
+			if *device == macDevice {
+				linkDir := filepath.Join(*root, "System/Cryptexes")
+				if err := os.MkdirAll(linkDir, 0o755); err != nil {
+					return err
+				}
+				link := filepath.Join(linkDir, "App")
+				if _, lerr := os.Lstat(link); os.IsNotExist(lerr) {
+					if err := os.Symlink("../Volumes/Preboot/Cryptexes/App", link); err != nil {
+						return err
+					}
+				}
+			}
+		}
 	}
 
 	step("cache")
@@ -242,6 +296,9 @@ func install(args []string) error {
 	}
 
 	step("registry")
+	if _, err := ensureDeviceIdentity(*root); err != nil {
+		return fmt.Errorf("device identity: %w", err)
+	}
 	treePath := img(fw.deviceTree)
 	if *local {
 		treePath += ".local"
@@ -256,7 +313,7 @@ func install(args []string) error {
 			return fmt.Errorf("macOS data volume: %w", err)
 		}
 	} else {
-		if err := prepareData(*root, *ikernel, false); err != nil {
+		if err := prepareData(*root, *ikernel, false, "no"); err != nil {
 			return fmt.Errorf("data volume: %w", err)
 		}
 	}
@@ -268,7 +325,7 @@ func install(args []string) error {
 		}
 	}
 	if !*keep && !*local {
-		for _, name := range []string{fw.systemImage, fw.cryptexImage} {
+		for _, name := range []string{fw.systemImage, fw.cryptexImage, fw.appCryptexImage} {
 			if name == "" {
 				continue
 			}
