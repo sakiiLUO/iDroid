@@ -3,15 +3,14 @@
 # (release, beta) left out, started on a push to main or by hand, and with the APK step
 # building three packages instead of one:
 #
-#   iDroid-0.11.0-mate20.apk    HUAWEI Mate 20 (HMA-AL00): Linux 4.14, no PAuth, 6 GB
-#   iDroid-0.11.0-honor50.apk   HONOR 50 (NTH-AN00):        Linux 5.4, no PAuth, 8 GB
-#   iDroid-0.11.0-generic.apk   the app's own defaults
+#   iDroid-0.12.0-mate20.apk    HUAWEI Mate 20 (HMA-AL00): Linux 4.14, no PAuth, 6 GB
+#   iDroid-0.12.0-honor50.apk   HONOR 50 (NTH-AN00):        Linux 5.4, no PAuth, 8 GB
+#   iDroid-0.12.0-generic.apk   the app's own defaults
 #
 # A profile (app/src/dev/idroid/panel/DeviceProfile.java) is the compiled resource
 # idroid_DeviceModel, written by scripts/build-apk.sh with IDROID_PROFILE from
 # app/profiles/<phone>/model; it adds, on the HONOR 50, keeping the camera service off the GPU.
-# The setup guide's kernel floor for a processor without PAuth is lowered from 4.19 to 4.14,
-# and the PAC key probe asks the instructions where the prctl is absent.
+# The setup guide's kernel floor for a processor without PAuth is lowered from 4.19 to 4.14.
 #
 # Signing: the repository secret ANDROID_KEYSTORE, as upstream: every run signs with that key.
 name: APK (profiles, build on demand)
@@ -53,9 +52,10 @@ jobs:
       # key as a changed one is. Not scripts/gpu-sources.sh: a change to it changes no source.
       - id: key
         run: |
-          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
+          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
-            scripts/build-location.sh \
+            scripts/build-location.sh scripts/build-cellular.sh scripts/build-stopwatch.sh \
+            scripts/test-ftvc.sh tests/host/FtvcEncoderTest.m tests/host/ftvctimingtest.c \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
           [ -n "$INPUTS" ]
           echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -90,14 +90,18 @@ jobs:
             build/gpu/bundle-mac/reims-graphics.bundle
           key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
 
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and location daemon
+      - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge, location and cellular daemons
         run: |
           scripts/build-camera.sh
+          scripts/build-airplay.sh
           scripts/build-audio.sh
           scripts/build-gamepad.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
           scripts/build-location.sh
+          scripts/build-cellular.sh
+      - name: CarPlay display encoder tests
+        run: scripts/test-ftvc.sh
       - name: Metal bundles
         if: steps.bundle.outputs.cache-hit != 'true'
         run: |
@@ -108,8 +112,8 @@ jobs:
       - name: Pack
         run: |
           mkdir -p build/ios
-          tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
-            guest-location \
+          tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
+            guest-location guest-cellular guest-stopwatch \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
           ls -l build/ios
@@ -135,6 +139,27 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # all of the history and its tags: the app's version (scripts/build-apk.sh)
+
+      # What `ios` has just made, or the kept one, which is kept here: saved and read on Linux
+      # alike, and only after `ios` passed. Before all that builds, so that a step that fails
+      # below does not lose them: on main, every pull request would then wait for a Mac to make
+      # them again. Kept parts that went between ios-kept's look and this (GitHub drops old
+      # caches) leave no artifact to take either, and the download fails: run it again.
+      - uses: actions/cache/restore@v6
+        id: kept
+        with:
+          path: build/ios
+          key: ${{ needs.ios-kept.outputs.key }}
+      - uses: actions/download-artifact@v8
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          name: ios
+          path: build/ios
+      - uses: actions/cache/save@v6
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: build/ios
+          key: ${{ needs.ios-kept.outputs.key }}
 
       - name: Toolchains
         run: |
@@ -226,26 +251,7 @@ jobs:
       - name: ikernel
         run: scripts/build.sh
 
-      # What `ios` has just made, or the kept one, which is kept here: saved and read on Linux
-      # alike, and only after `ios` passed. Kept parts that went between ios-kept's look and this
-      # (GitHub drops old caches) leave no artifact to take either, and the download fails: run
-      # it again.
-      - uses: actions/cache/restore@v6
-        id: kept
-        with:
-          path: build/ios
-          key: ${{ needs.ios-kept.outputs.key }}
-      - uses: actions/download-artifact@v8
-        if: steps.kept.outputs.cache-hit != 'true'
-        with:
-          name: ios
-          path: build/ios
-      - uses: actions/cache/save@v6
-        if: steps.kept.outputs.cache-hit != 'true'
-        with:
-          path: build/ios
-          key: ${{ needs.ios-kept.outputs.key }}
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
+      - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
         run: |
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
@@ -317,22 +323,28 @@ jobs:
           set -e
           mkdir -p out
           build() {
-            profile=$1 version=$2
+            profile=$1; version=$2
             rm -rf build/apk
             if [ -n "$profile" ]; then
               IDROID_PROFILE=$profile VERSION_NAME=$version VERSION_CODE=$3 scripts/build-apk.sh | tee "build/apk-$profile.log"
             else
               VERSION_NAME=$version VERSION_CODE=$3 scripts/build-apk.sh | tee "build/apk-generic.log"
             fi
+            log="build/apk-${profile:-generic}.log"
             # Every part is in it: build-apk.sh only warns about a missing one.
-            if grep '^build-apk.sh: no' "build/apk-${profile:-generic}.log"; then
+            if grep '^build-apk.sh: no' "$log"; then
               echo "::error::build-apk: a part is missing (above)"; exit 1
             fi
+            unzip -l build/apk/idroid.apk > build/apk-contents.txt
+            for lib in libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so; do
+              grep -q "lib/arm64-v8a/$lib\$" build/apk-contents.txt ||
+                { echo "::error::APK has no lib/arm64-v8a/$lib"; exit 1; }
+            done
             cp build/apk/idroid.apk "out/iDroid-$version.apk"
           }
-          build mate20  0.11.0-mate20   300012
-          build honor50 0.11.0-honor50  300013
-          build ""      0.11.0-generic  300014
+          build mate20  0.12.0-mate20   300022
+          build honor50 0.12.0-honor50  300023
+          build ""      0.12.0-generic  300024
           (cd out && sha256sum *.apk > SHA256SUMS && cat SHA256SUMS)
 
       - name: Android HID tests
@@ -344,12 +356,21 @@ jobs:
             java -cp "build/hid-tests:$CP" "dev.idroid.panel.${test}Test"
           done
 
-      - name: GPU driver selection
+      - name: GPU driver selection and guest failure diagnostics
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
-          mkdir -p build/gpu-tests
-          javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
-          java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
+          mkdir -p build/panel-tests
+          for test in GpuDriver ExitArchive; do
+            javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
+            java -cp "build/panel-tests:$CP" "dev.idroid.panel.${test}Test"
+          done
+
+      - name: TV remote
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/tv-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/tv-tests tests/android/TvRemoteTest.java
+          java -cp "build/tv-tests:$CP" dev.idroid.panel.TvRemoteTest
 
       - uses: actions/upload-artifact@v7
         with:

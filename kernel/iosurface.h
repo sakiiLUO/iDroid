@@ -48,7 +48,7 @@ void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint6
 
 // Creates the shared table (first process, before any fork).
 void init();
-// Forgets this process's mappings (exec: the address space is gone).
+// Forgets this process's mappings and returns its references (exec: the address space is gone).
 void reset();
 // Keep this process's local mapping table stable across the host fork.
 void before_fork();
@@ -58,6 +58,9 @@ void reset_after_fork();
 // Releases orphaned mappings captured across fork once VM and memobj locks are reset.
 void finish_fork_cleanup();
 void port_gone(uint32_t id);
+// Returns the references process `pid` (a guest's) ended with. Nothing of it may run any more: the
+// memory of its surfaces can be another surface's from here on.
+void process_gone(int32_t pid);
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.
@@ -76,11 +79,20 @@ void unhold(uint32_t id);
 // For the GPU (the bundle's ask for a surface's block in place): where the pixels of surface
 // `id`, which this process maps at `base` and asks `length` bytes of, lie in the surface RAM,
 // as whole pages. False for a surface that lies in none, or is not that. The surface's CPU
-// locks go to the GPU's host from here on.
+// locks go to the GPU's host from here on. On success call registration_done
+// when the exchange ends, including on failure.
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length);
+// Complete the pin taken by pages_for_gpu. If a submitted call lost its
+// reply, the shared range must also outlive that GPU client.
+void registration_done(uint32_t id, uint64_t unconfirmed_client);
 // A locked pixel range already mapped by this process. Unlike pages_for_gpu
 // this is a CPU write, and must not mark the surface as GPU-backed.
 bool ram_pixels(uint32_t id, uint64_t base, uint64_t length, uint64_t* at);
+// Takes a reference that is no process's, for pages someone outside iOS writes, who may go on after
+// this process is killed: they are then no other surface's. let_go returns it. False if there is no
+// such surface.
+bool keep(uint32_t id);
+void let_go(uint32_t id);
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 void cpu_reads(uint32_t id);

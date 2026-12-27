@@ -39,6 +39,10 @@ Lock g_reclaim_lock;
 
 constexpr uint64_t kMaxPages = (kGuestHiMax - kGuestLo) / kPage;
 uint64_t g_bits[kMaxPages / 64];  // 1 = used
+// Upper bound on used addresses outside the permanent commpage nesting
+// reservation. Updated under the allocator lock, inherited at fork. Lower
+// it only on exec, when the surviving ranges are completely known.
+uint64_t g_clear_end = kGuestLo;
 Lock g_lock;
 uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
@@ -160,11 +164,20 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
   }
 }
 
-void set_range(uint64_t p, uint64_t n, bool v) { set_range_bits(p, n, v); }
+void set_range(uint64_t p, uint64_t n, bool v) {
+  if (v && n) {
+    const uint64_t end = kGuestLo + (p + n) * kPage;
+    if (end > g_clear_end && (end > kNestingEnd || kGuestLo + p * kPage < kNestingStart))
+      g_clear_end = end;
+  }
+  set_range_bits(p, n, v);
+}
 
 // Clears allocator bits in [lo, hi) while leaving [kNestingStart, kNestingEnd) marked used,
 // keeping the nesting range's bitmap pages untouched and shared across forks.
 void clear_outside_nesting(uint64_t lo, uint64_t hi) {
+  if (hi > g_clear_end) hi = g_clear_end;
+  if (lo >= hi) return;
   if (lo < kNestingStart) {
     uint64_t end = hi < kNestingStart ? hi : kNestingStart;
     set_range((lo - kGuestLo) / kPage, (end - lo) / kPage, false);
@@ -195,6 +208,7 @@ void reset() {
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
   clear_outside_nesting(kGuestLo, g_guest_hi);
+  g_clear_end = kGuestLo;
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
@@ -224,6 +238,7 @@ void reset_keeping(const Range* kept, int nkept) {
     }
     clear_outside_nesting(cur, g_guest_hi);
   }
+  g_clear_end = kGuestLo;
   g_alloc_cur = 0;
   g_heap_cur = 0;
   new (&g_lock) Lock();
@@ -485,9 +500,18 @@ static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t 
   if (flags & 1) {  // VM_FLAGS_ANYWHERE
     const bool heap = is_heap_tag(flags >> 24);
     if (heap) {
-      uint64_t hint = (addr >= kHeapRangeLo && addr < kHeapRangeHi) ? addr : kHeapRangeLo;
-      addr = allocate_in_ranges(len, align, kHeapRangeLo, kHeapRangeHi, hint,
-                                hint == kHeapRangeLo ? &g_heap_cur : nullptr, 0, 0, 0);
+      if (identity::mac() && !heap_fits_range(len, align)) {
+        // On macOS, heap-tagged reservations whose size or alignment can never fit in
+        // [kHeapRangeLo, kHeapRangeHi) (e.g. Bun's 32 GiB-aligned MarkedBlockCage with
+        // VM_MEMORY_TCMALLOC) search [kHeapRangeHi, g_guest_hi). Requests that can fit
+        // keep strict heap-range confinement.
+        uint64_t hint = (addr >= kHeapRangeHi && addr < g_guest_hi) ? addr : kHeapRangeHi;
+        addr = allocate_in_ranges(len, align, kHeapRangeHi, g_guest_hi, hint, nullptr, 0, 0, 0);
+      } else {
+        uint64_t hint = (addr >= kHeapRangeLo && addr < kHeapRangeHi) ? addr : kHeapRangeLo;
+        addr = allocate_in_ranges(len, align, kHeapRangeLo, kHeapRangeHi, hint,
+                                  hint == kHeapRangeLo ? &g_heap_cur : nullptr, 0, 0, 0);
+      }
     } else if (!identity::mac()) {
       uint64_t hint = (addr >= kGuestLo && addr < kDefaultRangeEnd) ? addr : kAllocHint;
       addr = allocate_in_ranges(len, align, kGuestLo, kDefaultRangeEnd, hint,
@@ -551,7 +575,9 @@ static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t 
 }
 
 int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, int prot) {
-  return map_region(addr, size, mask, flags, prot, nullptr);
+  const int kr = map_region(addr, size, mask, flags, prot, nullptr);
+  if (kr == 0 && prot == (PROT_READ | PROT_WRITE)) memobj::note_fresh(*addr, size);
+  return kr;
 }
 
 int map_staged(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, int prot, void* staged) {

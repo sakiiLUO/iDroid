@@ -5,10 +5,15 @@
 // tests/host/sandboxtest.cpp can unit-test them directly without arm64 trap dependencies.
 #pragma once
 
+#include <sys/xattr.h>
+
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
 
 #include "codesign_parse.h"
 
@@ -362,9 +367,27 @@ inline bool is_protected_keychain_path(const char* canonical_guest_path) {
          path_within(canonical_guest_path, "/private/var/keybags");
 }
 
+// An iOS app sandbox does not expose /Applications (installed app bundles) to a containerized
+// app. Only raw "file-test-existence" probes use this restriction; other file operations keep
+// their existing result-word policy semantics.
+inline bool is_app_sandbox_probe_path(const char* canonical_guest_path) {
+  return canonical_guest_path && strncmp(canonical_guest_path, "/Applications", 13) == 0 &&
+         (canonical_guest_path[13] == '\0' || canonical_guest_path[13] == '/');
+}
+
+// Whether a data vault's storage class (its com.apple.rootless attribute, `len` bytes) is one
+// that caches sandbox profiles: shortcuts_sandbox_profile, the vault of siriactionsd's and
+// BackgroundShortcutRunner's compiled profiles.
+inline bool sandbox_profile_class(const char* storage_class, size_t len) {
+  constexpr char kProfiles[] = "sandbox_profile";
+  constexpr size_t kLen = sizeof kProfiles - 1;
+  return storage_class && len >= kLen && !memcmp(storage_class + len - kLen, kProfiles, kLen);
+}
+
 // Lock-free pre-filter for the syscall hot path: returns false only when `guest_path`
-// cannot normalize to any app Data container or /private/var/{Keychains,keybags}.
-inline bool is_potentially_protected_path(const char* p) {
+// cannot normalize to any app Data container, /private/var/{Keychains,keybags}, or
+// /Applications (the last only for "file-test-existence" probes).
+inline bool is_potentially_protected_path(const char* p, bool test_existence = false) {
   if (!p || p[0] != '/') return false;
   if (p[1] == '/' || strstr(p, "/..") != nullptr) return true;
   if (strncmp(p, "/private/var/mobile/Containers/Data/Application/", 48) == 0) return true;
@@ -373,6 +396,9 @@ inline bool is_potentially_protected_path(const char* p) {
   if (strncmp(p, "/private/var/Keychains", 22) == 0) return true;
   if (strncmp(p, "/private/var/keybags", 20) == 0) return true;
   if (strncmp(p, "/var/", 5) == 0) return true;
+  if (test_existence && strncmp(p, "/Applications", 13) == 0 &&
+      (p[13] == '\0' || p[13] == '/'))
+    return true;
   return false;
 }
 
@@ -435,6 +461,19 @@ class ExtensionTable {
     return -1;
   }
 
+  // Gives an entry that was added without access its access.
+  bool grant(int64_t handle, Access access, const char* canonical_path) {
+    char norm[kMaxPathLen] = {};
+    if (handle <= 0 || !normalize_guest_path(canonical_path, norm, sizeof norm)) return false;
+    for (Entry& e : entries_) {
+      if (!e.active || e.handle != handle) continue;
+      e.access = access;
+      snprintf(e.path, sizeof e.path, "%s", norm);
+      return true;
+    }
+    return false;
+  }
+
   bool release(int64_t handle) {
     if (handle <= 0) return false;
     for (int i = 0; i < kMaxExtensions; ++i) {
@@ -474,19 +513,31 @@ class ExtensionTable {
   size_t count_ = 0;
 };
 
+// A temporary-exception path entitlement opens another app's container to its holder (as on
+// macOS, where NotificationCenter's "/" lets it read the timelines widget extensions keep in their
+// containers' Data/SystemData), but not /private/var/{Keychains,keybags}.
+inline bool exception_grants_allow(const ExtensionTable* grants, const char* canonical_path, bool need_write) {
+  return grants && !is_protected_keychain_path(canonical_path) && grants->allows(canonical_path, need_write);
+}
+
 struct PolicyContext {
   uint32_t euid = 0;
   bool bypass_entitlement = false;
   const char* self_container = nullptr;
   const ExtensionTable* extensions = nullptr;
+  // The paths its executable's App Sandbox temporary-exception entitlements give it
+  // (com.apple.security.temporary-exception.files.absolute-path.read-only/read-write), until exec.
+  const ExtensionTable* grants = nullptr;
 };
 
-// Returns true when `guest_path` is a protected target (another app's Data container or
-// /private/var/{Keychains,keybags}) relative to `self_container`, writing the normalized
-// target path into `norm_out`. Returns false when the path is unrestricted (including
-// own container, AppGroups, SystemGroups, and system paths).
+// Returns true when `guest_path` is a protected target (another app's Data container,
+// /private/var/{Keychains,keybags}, or /Applications for "file-test-existence" probes)
+// relative to `self_container`, writing the normalized target path into `norm_out`.
+// Returns false when the path is unrestricted (including own container, AppGroups,
+// SystemGroups, and system paths).
 inline bool target_requires_extension(const char* self_container, const char* guest_path,
-                                      char* norm_out, size_t norm_cap) {
+                                      char* norm_out, size_t norm_cap,
+                                      bool test_existence = false) {
   char self_root[kMaxPathLen];
   if (!extract_app_container_root(self_container, self_root, sizeof self_root)) return false;
   if (!normalize_guest_path(guest_path, norm_out, norm_cap)) return false;
@@ -495,7 +546,8 @@ inline bool target_requires_extension(const char* self_container, const char* gu
   if (extract_app_container_root(norm_out, target_root, sizeof target_root)) {
     return strcmp(target_root, self_root) != 0;
   }
-  return is_protected_keychain_path(norm_out);
+  return is_protected_keychain_path(norm_out) ||
+         (test_existence && is_app_sandbox_probe_path(norm_out));
 }
 
 // Evaluates whether a containerized non-root process should be denied access to `guest_path`.
@@ -503,12 +555,16 @@ inline bool target_requires_extension(const char* self_container, const char* gu
 // never denied here. Containerized apps may freely access their own container, AppGroups,
 // SystemGroups, and system paths, but are denied direct access to another app's Data container
 // or /private/var/{Keychains,keybags} unless covered by a consumed sandbox extension.
-inline bool should_deny_path(const PolicyContext& ctx, const char* guest_path, bool need_write) {
+// "file-test-existence" probes additionally treat /Applications as restricted.
+inline bool should_deny_path(const PolicyContext& ctx, const char* guest_path, bool need_write,
+                             bool test_existence = false) {
   if (ctx.euid == 0 || ctx.bypass_entitlement) return false;
   char norm[kMaxSubjectLen];
-  if (!target_requires_extension(ctx.self_container, guest_path, norm, sizeof norm)) return false;
+  if (!target_requires_extension(ctx.self_container, guest_path, norm, sizeof norm,
+                                 test_existence))
+    return false;
   if (ctx.extensions && ctx.extensions->allows(norm, need_write)) return false;
-  return true;
+  return !exception_grants_allow(ctx.grants, norm, need_write);
 }
 
 // Whether a caller is authorized to assign container paths (call 0x42) or issue
@@ -541,16 +597,75 @@ enum class CheckResult {
   kNoSuchProcess,  // target_pid does not exist
 };
 
+// Whether the directory (host_path, or fd when host_path is null) is a vault of sandbox profiles,
+// whoever asks: its storage class, of any length, ends in sandbox_profile.
+inline bool profile_vault(const char* host_path, int fd) {
+  // rootless_set_storage_class takes a class of any length: one that does not fit the usual
+  // buffer is read again whole rather than taken for no class.
+  constexpr char kAttr[] = "user.com.apple.rootless";
+  auto get = [&](void* buf, size_t cap) {
+    return host_path ? getxattr(host_path, kAttr, buf, cap) : fgetxattr(fd, kAttr, buf, cap);
+  };
+  char small[64];
+  ssize_t n = get(small, sizeof small);
+  if (n >= 0 || errno != ERANGE) return n > 0 && sandbox_profile_class(small, static_cast<size_t>(n));
+  for (int tries = 0; tries < 3; ++tries) {  // the class can change between asking its size and reading it
+    const ssize_t size = get(nullptr, 0);
+    if (size <= 0) return false;
+    std::unique_ptr<char[]> big(new (std::nothrow) char[static_cast<size_t>(size)]);
+    if (!big) return false;
+    n = get(big.get(), static_cast<size_t>(size));
+    if (n >= 0) return n > 0 && sandbox_profile_class(big.get(), static_cast<size_t>(n));
+    if (errno != ERANGE) return false;
+  }
+  return false;
+}
+
+// Whether this process is sandboxed and the directory (host_path, or fd when host_path is null)
+// is a vault of sandbox profiles, which no profile opens to its own process. Checked where a
+// directory is opened and where one is listed (a descriptor opened before the profile applied).
+bool profile_vault_denied(const char* host_path, int fd);
 bool host_path_denied(const char* host_path, bool need_write);
 bool guest_path_denied(const char* guest_path, bool need_write);
-CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write);
+bool fd_denied(int fd, bool need_write);
+// On macOS, paths on the writable Data volume protected by System Integrity Protection
+// (/Library/Apple where XProtect.bundle lives, and /private/var/protected/xprotect where
+// XProtect updates live). Both sandbox_check() queries and actual write syscalls deny
+// mutations here (even for euid == 0) so rootless_check_trusted() and filesystem enforcement
+// share one policy. Authorized Apple rootless updates are not bypassed until signature-checked
+// rootless entitlements exist.
+inline bool is_macos_sip_protected_path(const char* guest_path) {
+  if (!guest_path || guest_path[0] != '/') return false;
+  char norm[kMaxSubjectLen];
+  const char* p = normalize_guest_path(guest_path, norm, sizeof norm) ? norm : guest_path;
+  if (strncmp(p, "/System/Volumes/Data", 20) == 0 && (p[20] == '\0' || p[20] == '/'))
+    p = p[20] ? p + 20 : "/";
+  auto pfx = [&](const char* s, size_t len) {
+    return strncmp(p, s, len) == 0 && (p[len] == '\0' || p[len] == '/');
+  };
+  return pfx("/Library/Apple", 14) || pfx("/private/var/protected/xprotect", 31) ||
+         pfx("/var/protected/xprotect", 23);
+}
+
+inline bool should_deny_macos_sip_write(bool macos_ssv, const char* guest_path, bool need_write) {
+  return macos_ssv && need_write && is_macos_sip_protected_path(guest_path);
+}
+
+CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write,
+                               bool test_existence = false);
 bool caller_may_manage_containers();
+// Sandbox call 0x43, which _container_init makes as sandbox_get_container_expected(): the
+// argument holds two pointers to 64-bit answers. Returns 0 or a Darwin errno.
+int container_expected(uint64_t uargs);
 
 // Returns 0 on success or a Darwin errno (EPERM, EINVAL, ENOMEM).
 int issue_extension(const char* ext_class, uint32_t type, const char* subject, uint64_t flags,
                     int32_t target_pid, char* out_tok, size_t out_cap);
 int consume_extension(const char* tok, size_t tok_len, int64_t* handle_out,
                       char* container_out = nullptr, size_t container_cap = 0);
+// For a consumed container token: the container becomes the process's own if it has none,
+// otherwise the handle becomes an extension for it.
+void assign_container(int64_t handle, const char* path);
 int release_extension(int64_t handle);
 
 }  // namespace idroid::sandbox
