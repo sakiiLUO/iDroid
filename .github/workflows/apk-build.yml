@@ -1,16 +1,15 @@
 # The project's APK workflow (.github/workflows/apk.yml) as this fork runs it: the same jobs
-# (ios-kept, ios on the xcode-27 hosted image, build on ubuntu-24.04), with the publishing jobs
-# (release, beta) left out, started on a push to main or by hand, and with the APK step
-# building three packages instead of one:
+# (ios-kept, ios on the xcode-27 hosted image, build on ubuntu-24.04), without the publishing
+# jobs, on a push to main or by hand, and with the APK step building three packages:
 #
-#   iDroid-0.12.0-mate20.apk    HUAWEI Mate 20 (HMA-AL00): Linux 4.14, no PAuth, 6 GB
-#   iDroid-0.12.0-honor50.apk   HONOR 50 (NTH-AN00):        Linux 5.4, no PAuth, 8 GB
-#   iDroid-0.12.0-generic.apk   the app's own defaults
+#   iDroid-0.14.1-mate20.apk    HUAWEI Mate 20 (HMA-AL00): Linux 4.14, no PAuth, 6 GB
+#   iDroid-0.14.1-honor50.apk   HONOR 50 (NTH-AN00):        Linux 5.4, no PAuth, 8 GB
+#   iDroid-0.14.1-generic.apk   the app's own defaults
 #
 # A profile (app/src/dev/idroid/panel/DeviceProfile.java) is the compiled resource
 # idroid_DeviceModel, written by scripts/build-apk.sh with IDROID_PROFILE from
-# app/profiles/<phone>/model; it adds, on the HONOR 50, keeping the camera service off the GPU.
-# The setup guide's kernel floor for a processor without PAuth is lowered from 4.19 to 4.14.
+# app/profiles/<phone>/model before Gradle compiles; on the HONOR 50 it keeps the camera
+# service off the GPU. The setup guide's kernel floor without PAuth is 4.14 (upstream: 4.19).
 #
 # Signing: the repository secret ANDROID_KEYSTORE, as upstream: every run signs with that key.
 name: APK (profiles, build on demand)
@@ -31,12 +30,8 @@ concurrency:
 permissions:
   contents: read
 
-# The metallibs committed in reims-vgpu's working copy, not ones a Mac's Xcode compiles: the path
-# a Linux host always takes, and the Mac's build script then watches nothing of Xcode's, whose
-# paths and times differ from runner to runner (gpu/README.md).
 env:
-  RVG_COMMITTED_METALLIBS: 1
-  NDK_VERSION: 29.0.14206865
+  NDK_VERSION: 30.0.16248370
   XCODE_VERSION: "27.2"
 
 jobs:
@@ -54,7 +49,7 @@ jobs:
         run: |
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
-            scripts/build-location.sh scripts/build-cellular.sh scripts/build-stopwatch.sh \
+            scripts/build-location.sh scripts/build-hooks.sh scripts/build-daemon.sh scripts/build-stopwatch.sh \
             scripts/test-ftvc.sh tests/host/FtvcEncoderTest.m tests/host/ftvctimingtest.c \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
           [ -n "$INPUTS" ]
@@ -90,7 +85,7 @@ jobs:
             build/gpu/bundle-mac/reims-graphics.bundle
           key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
 
-      - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge, location and cellular daemons
+      - name: Guest hooks, unified daemon, camera provider, mirroring encoder, speaker driver, and helpers
         run: |
           scripts/build-camera.sh
           scripts/build-airplay.sh
@@ -99,7 +94,8 @@ jobs:
           scripts/build-installer.sh
           scripts/build-dns.sh
           scripts/build-location.sh
-          scripts/build-cellular.sh
+          scripts/build-hooks.sh
+          scripts/build-daemon.sh
       - name: CarPlay display encoder tests
         run: scripts/test-ftvc.sh
       - name: Metal bundles
@@ -113,7 +109,7 @@ jobs:
         run: |
           mkdir -p build/ios
           tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
-            guest-location guest-cellular guest-stopwatch \
+            guest-location guest-hooks guest-daemon guest-stopwatch \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
           ls -l build/ios
@@ -216,7 +212,7 @@ jobs:
         id: driver
         with:
           path: build/gpu/driver
-          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'gpu/patches/panvk/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
+          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/libadrenotools/**', 'gpu/patches/mesa/**', 'gpu/patches/panvk/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
 
       - name: GPU sources
         if: steps.gpu-dist.outputs.cache-hit != 'true'
@@ -342,10 +338,11 @@ jobs:
             done
             cp build/apk/idroid.apk "out/iDroid-$version.apk"
           }
-          build mate20  0.12.0-mate20   300022
-          build honor50 0.12.0-honor50  300023
-          build ""      0.12.0-generic  300024
+          build mate20  0.14.1-mate20   300032
+          build honor50 0.14.1-honor50  300033
+          build ""      0.14.1-generic  300034
           (cd out && sha256sum *.apk > SHA256SUMS && cat SHA256SUMS)
+          echo "NAME=iDroid-profiles" >> "$GITHUB_ENV"
 
       - name: Android HID tests
         run: |
@@ -356,14 +353,21 @@ jobs:
             java -cp "build/hid-tests:$CP" "dev.idroid.panel.${test}Test"
           done
 
-      - name: GPU driver selection and guest failure diagnostics
+      - name: GPU driver selection, guest failure diagnostics, locales and Send to iOS
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/panel-tests
-          for test in GpuDriver ExitArchive; do
+          for test in GpuDriver ExitArchive Locales SendActivity; do
             javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
             java -cp "build/panel-tests:$CP" "dev.idroid.panel.${test}Test"
           done
+
+      - name: Send to iOS copy
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/panel-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests tests/android/SendActivityStreamTest.java
+          java -cp "build/panel-tests:$CP" dev.idroid.panel.SendActivityStreamTest
 
       - name: TV remote
         run: |
@@ -376,5 +380,12 @@ jobs:
         with:
           name: iDroid-profiles
           path: out/
+          if-no-files-found: error
+      # ikernel with its debug information, which the APK's has not: gives the lines of the host
+      # frames in a log from this build (llvm-addr2line).
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ikernel-${{ env.NAME }}
+          path: build/android/ikernel
           if-no-files-found: error
 

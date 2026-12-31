@@ -16,6 +16,7 @@ import (
 type cameraLens struct {
 	Width, Height                       int
 	MaxFrameRate                        int
+	OpticalZoomMax                      float64
 	PixelSize, FocalLength, LensFNumber *float64
 	HasAutoFocus                        *bool
 }
@@ -175,17 +176,19 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		name := profileLensName(unique)
 		if unique == padFrontCamera && !hasFront {
 			// Presented as the phone's front camera: under its own name, with the phone's port
-			// type, iPadOS never opened it. Its distortion correction is the Apple ISP's.
+			// type, iPadOS never opened it.
 			name = "Front Camera"
 			device["uniqueName"] = name
-			delete(device, "geometricDistortionCorrection")
-			delete(device, "GeometricDistortionCorrectionExpandsImageDimensions")
 		}
 		lens, ok := lenses[name]
 		if !ok || seen[name] {
 			continue
 		}
 		seen[name] = true
+		// Camera2 delivers processed buffers. The provider has no Apple ISP lens
+		// calibration, so the guest must not plan a second geometric correction pass.
+		delete(device, "geometricDistortionCorrection")
+		delete(device, "GeometricDistortionCorrectionExpandsImageDimensions")
 		multi, _ := device["MultiStream"].(map[string]any)
 		presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
 		if len(presets) == 0 && name == ultraWideCamera {
@@ -280,6 +283,12 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			}
 		}
 		device["iDroidLensProperties"] = props
+		// Presence opts the matching provider into the in-stream zoom protocol.
+		// An older host would close the stream on an unknown control byte.
+		delete(device, "iDroidOpticalZoomMax")
+		if name != "Front Camera" && lens.OpticalZoomMax >= 1 && lens.OpticalZoomMax <= 128 {
+			device["iDroidOpticalZoomMax"] = lens.OpticalZoomMax
+		}
 		kind := cameraLensKinds[name]
 		device["iDroidStream"] = kind.stream
 		device["iDroidPortType"] = kind.port
